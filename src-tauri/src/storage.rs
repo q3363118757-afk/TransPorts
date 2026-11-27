@@ -1,9 +1,9 @@
-use crate::crypto::{decrypt_with_key, encrypt_with_key, load_or_create_key};
+use crate::crypto::{decrypt_with_key, encrypt_with_key, load_or_create_key, try_decrypt_with_key};
 use crate::models::{Rule, Server, Settings, StoreData};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -36,6 +36,46 @@ fn encrypt_if_plain(val: Option<String>, key: &[u8; 32]) -> Option<String> {
     })
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".transport_write_probe_{}",
+        std::process::id()
+    ));
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn fallback_user_data_file() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data)
+                .join("TransPort")
+                .join("data")
+                .join("transport_store.json");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("TransPort")
+            .join("data")
+            .join("transport_store.json");
+    }
+    std::env::temp_dir()
+        .join("TransPort")
+        .join("data")
+        .join("transport_store.json")
+}
+
 impl StorageManager {
     pub fn new() -> Self {
         let path = Self::resolve_store_path();
@@ -57,7 +97,34 @@ impl StorageManager {
         }
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     fn resolve_store_path() -> PathBuf {
+        let candidate = Self::pick_preferred_store_path();
+        let parent = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        if dir_is_writable(parent) {
+            candidate
+        } else {
+            // Read-only installation directory (e.g., C:\Program Files): fall back to user profile data dir
+            let fallback = fallback_user_data_file();
+            if let Some(fb_parent) = fallback.parent() {
+                let _ = fs::create_dir_all(fb_parent);
+            }
+            fallback
+        }
+    }
+
+    fn pick_preferred_store_path() -> PathBuf {
         let cwd_file = PathBuf::from("data").join("transport_store.json");
         if cwd_file.exists() {
             return cwd_file;
@@ -235,20 +302,46 @@ impl StorageManager {
         server.private_key = normalize_optional_secret(server.private_key);
         server.passphrase = normalize_optional_secret(server.passphrase);
 
-        // Preserve existing encrypted credentials and metadata if not provided in update
+        let supplied_new_key = server.private_key.is_some();
+
+        // Preserve existing credentials only for the active auth mode;
+        // if user uploads a brand new private key without a passphrase, do NOT carry over stale passphrase.
         if let Some(existing) = guard.servers.iter().find(|s| s.id == server.id) {
-            if server.password.is_none() && existing.password.is_some() {
-                server.password = existing.password.clone();
+            match server.auth_type.as_str() {
+                "password" => {
+                    if server.password.is_none() && existing.password.is_some() {
+                        server.password = existing.password.clone();
+                    }
+                    server.private_key = None;
+                    server.passphrase = None;
+                }
+                "key" => {
+                    if server.private_key.is_none() && existing.private_key.is_some() {
+                        server.private_key = existing.private_key.clone();
+                    }
+                    if server.passphrase.is_none()
+                        && !supplied_new_key
+                        && existing.passphrase.is_some()
+                    {
+                        server.passphrase = existing.passphrase.clone();
+                    }
+                    server.password = None;
+                }
+                "none" => {
+                    server.password = None;
+                    server.private_key = None;
+                    server.passphrase = None;
+                }
+                _ => {}
             }
-            if server.private_key.is_none() && existing.private_key.is_some() {
-                server.private_key = existing.private_key.clone();
-            }
-            if server.passphrase.is_none() && existing.passphrase.is_some() {
-                server.passphrase = existing.passphrase.clone();
-            }
+
             if server.created_at.is_empty() {
                 server.created_at = existing.created_at.clone();
             }
+        } else if server.auth_type == "none" {
+            server.password = None;
+            server.private_key = None;
+            server.passphrase = None;
         }
 
         if server.created_at.is_empty() {
@@ -394,17 +487,44 @@ impl StorageManager {
         Ok(settings)
     }
 
+    /// Exports a portable JSON backup with decrypted credentials so it can be restored on another machine.
     pub fn export_data(&self) -> Result<String, String> {
         let guard = self.data.read().map_err(|e| e.to_string())?;
-        serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())
+        let mut portable = guard.clone();
+        for s in &mut portable.servers {
+            s.password = s
+                .password
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .map(|enc| decrypt_with_key(enc, &self.enc_key));
+            s.private_key = s
+                .private_key
+                .as_ref()
+                .filter(|k| !k.is_empty())
+                .map(|enc| decrypt_with_key(enc, &self.enc_key));
+            s.passphrase = s
+                .passphrase
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .map(|enc| decrypt_with_key(enc, &self.enc_key));
+        }
+        serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())
     }
 
+    /// Imports JSON backup, validating any legacy `enc:` fields against this machine's key and re-encrypting all plaintext secrets with this machine's `master.key`.
     pub fn import_data(&self, json_str: &str) -> Result<bool, String> {
         let mut imported: StoreData = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
         for s in &mut imported.servers {
-            s.password = encrypt_if_plain(normalize_optional_secret(s.password.take()), &self.enc_key);
-            s.private_key = encrypt_if_plain(normalize_optional_secret(s.private_key.take()), &self.enc_key);
-            s.passphrase = encrypt_if_plain(normalize_optional_secret(s.passphrase.take()), &self.enc_key);
+            for field in [&mut s.password, &mut s.private_key, &mut s.passphrase] {
+                if let Some(val) = normalize_optional_secret(field.take()) {
+                    let plain = if val.starts_with("enc:") {
+                        try_decrypt_with_key(&val, &self.enc_key)?
+                    } else {
+                        val
+                    };
+                    *field = Some(encrypt_with_key(&plain, &self.enc_key));
+                }
+            }
             s.has_password = s.password.as_ref().map_or(false, |p| !p.is_empty());
             s.has_private_key = s.private_key.as_ref().map_or(false, |k| !k.is_empty());
             s.has_passphrase = s.passphrase.as_ref().map_or(false, |p| !p.is_empty());

@@ -104,9 +104,15 @@ export default function RulesView({ rules, servers, settings, onRefreshRules, on
 
   const handleConfirmDeploy = async () => {
     if (!ruleToDeploy || !targetServerId) return;
+    // Clone with a fresh ID if deploying an unbound template or deploying to a different server,
+    // so existing template / other server's rule is never overwritten.
+    const shouldClone = !ruleToDeploy.serverId || ruleToDeploy.serverId !== targetServerId;
     const ruleWithServer = {
       ...ruleToDeploy,
-      serverId: targetServerId
+      id: shouldClone ? '' : ruleToDeploy.id,
+      serverId: targetServerId,
+      createdAt: shouldClone ? '' : ruleToDeploy.createdAt,
+      lastUsedAt: shouldClone ? null : ruleToDeploy.lastUsedAt
     };
     setIsDeployModalOpen(false);
     onStartRuleWithServer(ruleWithServer);

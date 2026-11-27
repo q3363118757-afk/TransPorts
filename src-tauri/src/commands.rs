@@ -44,14 +44,15 @@ pub async fn servers_test(
 ) -> Result<TestConnectionResult, String> {
     if !server.id.is_empty() {
         if let Some(full) = storage.get_server_with_secrets(&server.id) {
+            let supplied_new_key = !server.private_key.as_deref().unwrap_or("").is_empty();
             if server.password.as_deref().unwrap_or("").is_empty() {
                 server.password = full.password;
             }
-            if server.private_key.as_deref().unwrap_or("").is_empty() {
+            if !supplied_new_key {
                 server.private_key = full.private_key;
-            }
-            if server.passphrase.as_deref().unwrap_or("").is_empty() {
-                server.passphrase = full.passphrase;
+                if server.passphrase.as_deref().unwrap_or("").is_empty() {
+                    server.passphrase = full.passphrase;
+                }
             }
         }
     }
@@ -228,6 +229,23 @@ pub async fn terminal_close(
 }
 
 #[tauri::command]
+pub fn clipboard_read() -> Result<String, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {}", e))?;
+    match cb.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(format!("读取剪贴板失败: {}", e)),
+    }
+}
+
+#[tauri::command]
+pub fn clipboard_write(text: String) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {}", e))?;
+    cb.set_text(text)
+        .map_err(|e| format!("写入剪贴板失败: {}", e))
+}
+
+#[tauri::command]
 pub fn settings_get(storage: State<Arc<StorageManager>>) -> Settings {
     storage.get_settings()
 }
@@ -243,6 +261,40 @@ pub fn settings_save(
 #[tauri::command]
 pub fn data_export(storage: State<Arc<StorageManager>>) -> Result<String, String> {
     storage.export_data()
+}
+
+#[tauri::command]
+pub async fn data_export_to_file(
+    storage: State<'_, Arc<StorageManager>>,
+) -> Result<SelectFileResult, String> {
+    let json = storage.export_data()?;
+    let default_name = format!(
+        "transport-backup-{}.json",
+        chrono::Local::now().format("%Y-%m-%d")
+    );
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("导出 TransPort 配置备份")
+        .set_file_name(&default_name)
+        .add_filter("JSON 备份文件", &["json"])
+        .save_file()
+        .await;
+
+    if let Some(handle) = file {
+        tokio::fs::write(handle.path(), json.as_bytes())
+            .await
+            .map_err(|e| format!("写入备份文件失败: {}", e))?;
+        Ok(SelectFileResult {
+            success: true,
+            file_path: handle.path().to_string_lossy().to_string(),
+            content: String::new(),
+        })
+    } else {
+        Ok(SelectFileResult {
+            success: false,
+            file_path: String::new(),
+            content: String::new(),
+        })
+    }
 }
 
 #[tauri::command]
@@ -269,7 +321,6 @@ pub fn window_maximize(window: Window) -> Result<(), String> {
 
 #[tauri::command]
 pub fn window_close(window: Window) -> Result<(), String> {
-    // Hide window to system tray instead of destroying process
     window.hide().map_err(|e| e.to_string())
 }
 
@@ -326,38 +377,30 @@ fn create_windows_shortcut(file_title: &str, args: &str, description: &str) -> S
             }
         };
 
-        let user_profile = match std::env::var("USERPROFILE") {
-            Ok(p) => PathBuf::from(p),
-            Err(e) => {
-                return ShortcutResult {
-                    success: false,
-                    path: None,
-                    error: Some(format!("无法获取桌面路径: {}", e)),
-                };
-            }
-        };
-
-        let desktop_dir = user_profile.join("Desktop");
         let safe_name = sanitize_filename(file_title);
-        let shortcut_path = desktop_dir.join(format!("[TransPort] {}.lnk", safe_name));
+        let file_name = format!("[TransPort] {}.lnk", safe_name);
         let working_dir = exe_path
             .parent()
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| desktop_dir.clone());
+            .unwrap_or_else(|| PathBuf::from("."));
 
-        let shortcut_str = shortcut_path.to_string_lossy().to_string();
         let exe_str = exe_path.to_string_lossy().to_string();
         let work_str = working_dir.to_string_lossy().to_string();
 
+        // Resolve real Windows Desktop (supports OneDrive Desktop Backup & custom folder redirection)
         let ps_script = format!(
             "$ws = New-Object -ComObject WScript.Shell; \
-             $sc = $ws.CreateShortcut('{}'); \
+             $desktop = $ws.SpecialFolders.Item('Desktop'); \
+             if ([string]::IsNullOrWhiteSpace($desktop)) {{ $desktop = [Environment]::GetFolderPath('Desktop') }}; \
+             $scPath = Join-Path $desktop '{}'; \
+             $sc = $ws.CreateShortcut($scPath); \
              $sc.TargetPath = '{}'; \
              $sc.Arguments = '{}'; \
              $sc.WorkingDirectory = '{}'; \
              $sc.Description = '{}'; \
-             $sc.Save()",
-            escape_ps_single_quoted(&shortcut_str),
+             $sc.Save(); \
+             Write-Output $scPath",
+            escape_ps_single_quoted(&file_name),
             escape_ps_single_quoted(&exe_str),
             escape_ps_single_quoted(args),
             escape_ps_single_quoted(&work_str),
@@ -377,11 +420,18 @@ fn create_windows_shortcut(file_title: &str, args: &str, description: &str) -> S
             .output();
 
         match output {
-            Ok(out) if out.status.success() => ShortcutResult {
-                success: true,
-                path: Some(shortcut_str),
-                error: None,
-            },
+            Ok(out) if out.status.success() => {
+                let created_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                ShortcutResult {
+                    success: true,
+                    path: if created_path.is_empty() {
+                        None
+                    } else {
+                        Some(created_path)
+                    },
+                    error: None,
+                }
+            }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 ShortcutResult {

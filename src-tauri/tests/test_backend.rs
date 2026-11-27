@@ -1,6 +1,6 @@
 use app_lib::crypto::{decrypt, encrypt};
 use app_lib::models::{Rule, Server};
-use app_lib::ssh::connect_ssh;
+use app_lib::ssh::{connect_ssh, normalize_ssh_host};
 use app_lib::storage::StorageManager;
 use app_lib::terminal::decode_utf8_stream;
 use app_lib::tunnel::TunnelManager;
@@ -200,6 +200,96 @@ fn test_utf8_stream_decoder() {
 
     assert!(pending.is_empty());
     assert_eq!(reconstructed, text);
+}
+
+#[test]
+fn test_russh_rsa_key_support() {
+    let mut rng = rand::rng();
+    let rsa_key =
+        russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Rsa { hash: None })
+            .expect("russh rsa feature must be enabled to support RSA keys");
+    let pem = rsa_key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("RSA key must encode to OpenSSH PEM");
+    let decoded = russh::keys::decode_secret_key(&pem, None)
+        .expect("decode_secret_key must decode RSA private keys");
+    assert!(matches!(
+        decoded.algorithm(),
+        russh::keys::Algorithm::Rsa { .. }
+    ));
+}
+
+#[test]
+fn test_ipv6_host_normalization() {
+    assert_eq!(normalize_ssh_host("  192.0.2.10  "), "192.0.2.10");
+    assert_eq!(normalize_ssh_host("[::1]"), "::1");
+    assert_eq!(normalize_ssh_host("fd00::1"), "fd00::1");
+    assert_eq!(normalize_ssh_host("  [2001:db8::42] "), "2001:db8::42");
+}
+
+#[test]
+fn test_cross_device_portable_backup_and_key_replacement() {
+    let base = std::env::temp_dir().join(format!(
+        "transport_portable_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir_a = base.join("machine_a");
+    let dir_b = base.join("machine_b");
+    let store_a = StorageManager::from_path(dir_a.join("transport_store.json"));
+    let store_b = StorageManager::from_path(dir_b.join("transport_store.json"));
+
+    let srv = Server {
+        id: "".into(),
+        name: "Key Server".into(),
+        host: "192.0.2.99".into(),
+        port: 22,
+        username: "admin".into(),
+        auth_type: "key".into(),
+        password: None,
+        private_key: Some("KEY-V1".into()),
+        passphrase: Some("old-passphrase".into()),
+        has_password: false,
+        has_private_key: false,
+        has_passphrase: false,
+        tag: "prod".into(),
+        created_at: "".into(),
+    };
+    let saved = store_a.save_server(srv).expect("Save on Machine A");
+    assert!(saved.has_passphrase);
+
+    // Export from Machine A and import on Machine B (different master.key!)
+    let backup_json = store_a.export_data().expect("Export on Machine A");
+    store_b
+        .import_data(&backup_json)
+        .expect("Import on Machine B must succeed");
+
+    let restored = store_b
+        .get_server_with_secrets(&saved.id)
+        .expect("Restored server must exist on Machine B");
+    assert_eq!(restored.private_key.as_deref(), Some("KEY-V1"));
+    assert_eq!(restored.passphrase.as_deref(), Some("old-passphrase"));
+
+    // Replacing with a new unencrypted key (passphrase = None) must clear stale passphrase
+    let mut replace_key = restored.clone();
+    replace_key.private_key = Some("KEY-V2-NO-PASS".into());
+    replace_key.passphrase = None;
+    let updated = store_b.save_server(replace_key).expect("Replace key");
+    assert!(!updated.has_passphrase);
+    let after = store_b.get_server_with_secrets(&saved.id).unwrap();
+    assert_eq!(after.private_key.as_deref(), Some("KEY-V2-NO-PASS"));
+    assert!(after.passphrase.is_none());
+
+    // Importing raw disk file from Machine A (encrypted with A's master.key) into Machine B must fail cleanly
+    let raw_disk_a = std::fs::read_to_string(dir_a.join("transport_store.json")).unwrap();
+    assert!(
+        store_b.import_data(&raw_disk_a).is_err(),
+        "Foreign raw encrypted store must return an explicit decryption error"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]

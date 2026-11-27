@@ -1,6 +1,7 @@
+use crate::single_instance::SingleInstanceGuard;
 use crate::terminal::TerminalManager;
 use crate::tunnel::TunnelManager;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -40,6 +41,15 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if let Some(term_mgr) = app_handle.try_state::<Arc<TerminalManager>>() {
                             term_mgr.close_all().await;
+                        }
+                        if let Some(guard_state) =
+                            app_handle.try_state::<Mutex<Option<SingleInstanceGuard>>>()
+                        {
+                            if let Ok(mut g) = guard_state.lock() {
+                                if let Some(guard) = g.take() {
+                                    guard.cleanup();
+                                }
+                            }
                         }
                         app_handle.exit(0);
                     });

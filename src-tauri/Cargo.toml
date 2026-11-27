@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "TransPort - Modern SSH Port Forwarding & Terminal Desktop Client"
 authors = ["TransPort Contributors"]
 license = "MIT"
-repository = ""
+repository = "https://github.com/q3363118757-afk/TransPorts"
 edition = "2024"
 rust-version = "1.90"
 
@@ -35,3 +35,4 @@ rfd = "0.17.2"
 hex = "0.4.3"
 sha2 = "0.11.1"
 chrono = "0.4.45"
+arboard = { version = "3.4", default-features = false }

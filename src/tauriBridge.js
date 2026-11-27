@@ -64,15 +64,23 @@ export function initTauriBridge() {
     clipboard: {
       readText: async () => {
         try {
-          return await navigator.clipboard.readText();
+          return await invoke('clipboard_read');
         } catch (e) {
-          return '';
+          try {
+            return await navigator.clipboard.readText();
+          } catch (_) {
+            return '';
+          }
         }
       },
       writeText: async (text) => {
         try {
-          await navigator.clipboard.writeText(text);
-        } catch (e) {}
+          await invoke('clipboard_write', { text: text || '' });
+        } catch (e) {
+          try {
+            await navigator.clipboard.writeText(text || '');
+          } catch (_) {}
+        }
       }
     },
     shortcuts: {
@@ -106,6 +114,7 @@ export function initTauriBridge() {
     },
     backup: {
       exportData: () => invoke('data_export'),
+      exportToFile: () => invoke('data_export_to_file'),
       importData: (jsonStr) => invoke('data_import', { jsonStr })
     },
     window: {

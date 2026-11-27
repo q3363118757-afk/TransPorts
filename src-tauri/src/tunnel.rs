@@ -500,7 +500,12 @@ impl TunnelManager {
                                     .get_server_with_secrets(&server.id)
                                     .unwrap_or_else(|| server.clone());
 
-                                match connect_ssh(&target_server).await {
+                                let connect_res = tokio::select! {
+                                    _ = cancel_rx.recv() => break,
+                                    res = connect_ssh(&target_server) => res,
+                                };
+
+                                match connect_res {
                                     Ok(new_session) => {
                                         shared_session.replace(new_session).await;
                                         tunnel_clone.set_state("running", None);
@@ -543,55 +548,63 @@ impl TunnelManager {
                                     conn_counter.fetch_add(1, Ordering::Relaxed);
                                     mgr.emit_status_change(&app_notify).await;
 
-                                    if let Ok(channel) = session_handle
+                                    match session_handle
                                         .channel_open_direct_tcpip(&r_host, remote_port, &orig_ip, local_port)
                                         .await
                                     {
-                                        let mut channel_stream = channel.into_stream();
-                                        let (mut l_rx, mut l_tx) = local_stream.split();
-                                        let (mut r_rx, mut r_tx) = tokio::io::split(&mut channel_stream);
+                                        Ok(channel) => {
+                                            let mut channel_stream = channel.into_stream();
+                                            let (mut l_rx, mut l_tx) = local_stream.split();
+                                            let (mut r_rx, mut r_tx) = tokio::io::split(&mut channel_stream);
 
-                                        let client_to_remote = async {
-                                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                            let mut buf = [0u8; 16384];
-                                            loop {
-                                                match l_rx.read(&mut buf).await {
-                                                    Ok(0) => break,
-                                                    Ok(n) => {
-                                                        b_out.fetch_add(n as u64, Ordering::Relaxed);
-                                                        if r_tx.write_all(&buf[..n]).await.is_err() {
-                                                            break;
+                                            let client_to_remote = async {
+                                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                                let mut buf = [0u8; 16384];
+                                                loop {
+                                                    match l_rx.read(&mut buf).await {
+                                                        Ok(0) => break,
+                                                        Ok(n) => {
+                                                            b_out.fetch_add(n as u64, Ordering::Relaxed);
+                                                            if r_tx.write_all(&buf[..n]).await.is_err() {
+                                                                break;
+                                                            }
                                                         }
+                                                        Err(_) => break,
                                                     }
-                                                    Err(_) => break,
                                                 }
-                                            }
-                                            let _ = r_tx.shutdown().await;
-                                        };
+                                                let _ = r_tx.shutdown().await;
+                                            };
 
-                                        let remote_to_client = async {
-                                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                            let mut buf = [0u8; 16384];
-                                            loop {
-                                                match r_rx.read(&mut buf).await {
-                                                    Ok(0) => break,
-                                                    Ok(n) => {
-                                                        b_in.fetch_add(n as u64, Ordering::Relaxed);
-                                                        if l_tx.write_all(&buf[..n]).await.is_err() {
-                                                            break;
+                                            let remote_to_client = async {
+                                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                                let mut buf = [0u8; 16384];
+                                                loop {
+                                                    match r_rx.read(&mut buf).await {
+                                                        Ok(0) => break,
+                                                        Ok(n) => {
+                                                            b_in.fetch_add(n as u64, Ordering::Relaxed);
+                                                            if l_tx.write_all(&buf[..n]).await.is_err() {
+                                                                break;
+                                                            }
                                                         }
+                                                        Err(_) => break,
                                                     }
-                                                    Err(_) => break,
                                                 }
-                                            }
-                                            let _ = l_tx.shutdown().await;
-                                        };
+                                                let _ = l_tx.shutdown().await;
+                                            };
 
-                                        tokio::select! {
-                                            _ = conn_cancel_rx.recv() => {}
-                                            _ = async {
-                                                tokio::join!(client_to_remote, remote_to_client);
-                                            } => {}
+                                            tokio::select! {
+                                                _ = conn_cancel_rx.recv() => {}
+                                                _ = async {
+                                                    tokio::join!(client_to_remote, remote_to_client);
+                                                } => {}
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[TransPort] Failed to open direct-tcpip {}:{} -> {}",
+                                                r_host, remote_port, e
+                                            );
                                         }
                                     }
 

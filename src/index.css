@@ -1036,3 +1036,63 @@ body::after {
 .batch-port-row input:first-child {
   font-family: var(--font-sans);
 }
+
+/* Modal scroll safety */
+.modal-body {
+  max-height: 68vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* Loading spinner */
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+/* Terminal Right-Click Context Menu */
+.terminal-context-menu {
+  position: fixed;
+  z-index: 3000;
+  min-width: 172px;
+  padding: 6px;
+  background: rgba(15, 22, 38, 0.96);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(0, 210, 255, 0.28);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md), 0 0 24px rgba(0, 0, 0, 0.55);
+  user-select: none;
+  animation: fadeIn 0.12s ease-out;
+}
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--text-main);
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.ctx-item:hover {
+  background: rgba(0, 210, 255, 0.14);
+  color: #fff;
+}
+
+.ctx-item.disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.ctx-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 5px 4px;
+}

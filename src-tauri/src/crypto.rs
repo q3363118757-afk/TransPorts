@@ -57,9 +57,13 @@ pub fn load_or_create_key(key_path: &Path) -> [u8; 32] {
 
     let key = generate_random_key();
     if let Some(parent) = key_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create master key directory {:?}: {}", parent, e);
+        }
     }
-    let _ = fs::write(key_path, hex::encode(key));
+    if let Err(e) = fs::write(key_path, hex::encode(key)) {
+        eprintln!("Failed to persist master key {:?}: {}", key_path, e);
+    }
     key
 }
 
@@ -93,28 +97,26 @@ pub fn encrypt_with_key(plain_text: &str, key: &[u8; 32]) -> String {
     }
 }
 
-pub fn decrypt_with_key(cipher_text: &str, key: &[u8; 32]) -> String {
+/// Strict decryption returning `Err` if ciphertext is corrupted or encrypted with a different key.
+pub fn try_decrypt_with_key(cipher_text: &str, key: &[u8; 32]) -> Result<String, String> {
     if !cipher_text.starts_with("enc:") {
-        return cipher_text.to_string();
+        return Ok(cipher_text.to_string());
     }
 
     let parts: Vec<&str> = cipher_text.split(':').collect();
     if parts.len() != 4 {
-        return cipher_text.to_string();
+        return Err("无效的密文格式".into());
     }
 
-    let iv = match hex::decode(parts[1]) {
-        Ok(v) if v.len() == 12 => v,
-        _ => return cipher_text.to_string(),
-    };
-    let tag = match hex::decode(parts[2]) {
-        Ok(v) if v.len() == 16 => v,
-        _ => return cipher_text.to_string(),
-    };
-    let ciphertext = match hex::decode(parts[3]) {
-        Ok(v) => v,
-        _ => return cipher_text.to_string(),
-    };
+    let iv = hex::decode(parts[1])
+        .ok()
+        .filter(|v| v.len() == 12)
+        .ok_or_else(|| "无效的密文 IV".to_string())?;
+    let tag = hex::decode(parts[2])
+        .ok()
+        .filter(|v| v.len() == 16)
+        .ok_or_else(|| "无效的密文认证标签".to_string())?;
+    let ciphertext = hex::decode(parts[3]).map_err(|_| "无效的密文内容".to_string())?;
 
     let cipher = Aes256Gcm::new_from_slice(key).expect("Invalid key length");
     let mut iv_arr = [0u8; 12];
@@ -124,10 +126,15 @@ pub fn decrypt_with_key(cipher_text: &str, key: &[u8; 32]) -> String {
     let mut combined = ciphertext;
     combined.extend_from_slice(&tag);
 
-    match cipher.decrypt(&nonce, combined.as_ref()) {
-        Ok(decrypted_bytes) => String::from_utf8(decrypted_bytes).unwrap_or_default(),
-        Err(_) => String::new(),
-    }
+    let decrypted_bytes = cipher
+        .decrypt(&nonce, combined.as_ref())
+        .map_err(|_| "密文解密失败（可能来自另一台设备加密的旧版备份，无法用当前主密钥解开）".to_string())?;
+
+    String::from_utf8(decrypted_bytes).map_err(|_| "解密结果非有效 UTF-8".to_string())
+}
+
+pub fn decrypt_with_key(cipher_text: &str, key: &[u8; 32]) -> String {
+    try_decrypt_with_key(cipher_text, key).unwrap_or_default()
 }
 
 pub fn encrypt(plain_text: &str) -> String {

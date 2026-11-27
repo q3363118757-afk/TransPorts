@@ -63,6 +63,13 @@ export default function SettingsView({ settings: propSettings, onSettingsChange 
 
   const handleExportData = async () => {
     try {
+      if (window.api?.backup?.exportToFile) {
+        const res = await window.api.backup.exportToFile();
+        if (res && res.success) {
+          showToast(`配置备份已保存至: ${res.filePath}`, 'success', 4500);
+        }
+        return;
+      }
       const dataStr = await window.api.backup.exportData();
       const blob = new Blob([dataStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -79,6 +86,8 @@ export default function SettingsView({ settings: propSettings, onSettingsChange 
 
   const handleImportData = (e) => {
     const file = e.target.files[0];
+    // Reset input value so re-selecting the same file always triggers onChange
+    e.target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
@@ -87,7 +96,7 @@ export default function SettingsView({ settings: propSettings, onSettingsChange 
         const jsonContent = event.target.result;
         const res = await window.api.backup.importData(jsonContent);
         if (res) {
-          showToast('数据恢复成功！正在重新加载...', 'success');
+          showToast('数据恢复成功！已使用本机主密钥重新加密凭据，正在重新加载...', 'success');
           setTimeout(() => {
             window.location.reload();
           }, 1000);
@@ -180,7 +189,7 @@ export default function SettingsView({ settings: propSettings, onSettingsChange 
           </div>
 
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginBottom: '18px' }}>
-            所有保存在本机的服务器密码、私钥及 Passphrase 均使用 <strong>AES-256-GCM</strong> 算法加密存储在本地目录，杜绝明文泄漏。
+            所有保存在本机的服务器密码、私钥及 Passphrase 均使用本机独立生成的随机主密钥结合 <strong>AES-256-GCM</strong> 加密存储。导出的备份 JSON 支持跨设备迁移（请妥善保管备份文件，恢复时将自动使用新设备主密钥重新加密）。
           </p>
 
           <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>

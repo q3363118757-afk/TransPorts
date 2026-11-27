@@ -1,4 +1,5 @@
 use crate::models::Server;
+use russh::client::KeyboardInteractiveAuthResponse;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,42 @@ impl russh::client::Handler for SimpleClientHandler {
     }
 }
 
+/// Normalizes host input (strips optional `[...]` brackets for IPv6 literals).
+pub fn normalize_ssh_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+async fn try_keyboard_interactive_password(
+    session: &mut russh::client::Handle<SimpleClientHandler>,
+    username: &str,
+    password: &str,
+) -> Result<bool, String> {
+    let mut reply = session
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|e| format!("Keyboard-Interactive 认证异常: {}", e))?;
+
+    for _ in 0..5 {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let responses = vec![password.to_string(); prompts.len()];
+                reply = session
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await
+                    .map_err(|e| format!("Keyboard-Interactive 响应异常: {}", e))?;
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 pub async fn connect_ssh(
     server: &Server,
 ) -> Result<russh::client::Handle<SimpleClientHandler>, String> {
@@ -25,14 +62,26 @@ pub async fn connect_ssh(
     let config = Arc::new(config);
     let handler = SimpleClientHandler;
 
-    let target = format!("{}:{}", server.host.trim(), server.port);
+    let host = normalize_ssh_host(&server.host);
+    let display_target = if host.contains(':') {
+        format!("[{}]:{}", host, server.port)
+    } else {
+        format!("{}:{}", host, server.port)
+    };
+
+    // Pass `(host, port)` tuple so Rust ToSocketAddrs natively resolves IPv4, IPv6, and domain names
     let mut session = tokio::time::timeout(
         Duration::from_secs(15),
-        russh::client::connect(config, &target, handler),
+        russh::client::connect(config, (host, server.port), handler),
     )
     .await
-    .map_err(|_| format!("连接目标服务器 {} 超时（15 秒），请检查地址、端口或网络状态", target))?
-    .map_err(|e| format!("无法连接到目标服务器 {}: {}", target, e))?;
+    .map_err(|_| {
+        format!(
+            "连接目标服务器 {} 超时（15 秒），请检查地址、端口或网络状态",
+            display_target
+        )
+    })?
+    .map_err(|e| format!("无法连接到目标服务器 {}: {}", display_target, e))?;
 
     match server.auth_type.as_str() {
         "none" => {
@@ -54,7 +103,17 @@ pub async fn connect_ssh(
                 .await
                 .map_err(|e| format!("密码认证异常: {}", e))?;
             if !auth_res.success() {
-                return Err("密码认证失败，用户名或密码错误".into());
+                // Automatically fall back to PAM keyboard-interactive (common on Debian/Ubuntu/macOS/FreeBSD)
+                let kb_ok = try_keyboard_interactive_password(
+                    &mut session,
+                    &server.username,
+                    password,
+                )
+                .await
+                .unwrap_or(false);
+                if !kb_ok {
+                    return Err("密码认证失败，用户名或密码错误".into());
+                }
             }
         }
         "key" => {
@@ -62,10 +121,7 @@ pub async fn connect_ssh(
             if key_data.trim().is_empty() {
                 return Err("未提供 SSH 私钥数据".into());
             }
-            let passphrase = server
-                .passphrase
-                .as_deref()
-                .filter(|p| !p.is_empty());
+            let passphrase = server.passphrase.as_deref().filter(|p| !p.is_empty());
             let raw_key = russh::keys::decode_secret_key(key_data, passphrase)
                 .map_err(|e| format!("私钥解析失败 (可能需要 Passphrase 或格式不符): {}", e))?;
 
