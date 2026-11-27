@@ -1,0 +1,37 @@
+[package]
+name = "app"
+version = "1.0.0"
+description = "TransPort - Modern SSH Port Forwarding & Terminal Desktop Client"
+authors = ["TransPort Contributors"]
+license = "MIT"
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.3" }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.12.4", features = ["tray-icon"] }
+tauri-plugin-log = "2"
+russh = { version = "0.64.1", default-features = false, features = ["ring", "flate2"] }
+tokio = { version = "1.53", features = ["full"] }
+aes-gcm = "0.11.1"
+rand = "0.10.3"
+base64 = "0.23.1"
+rfd = "0.17.2"
+hex = "0.4.3"
+sha2 = "0.11.1"
+chrono = "0.4.45"
